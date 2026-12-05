@@ -4,216 +4,116 @@
 # (vLLM or any OpenAI-compatible server that exposes the Anthropic
 # /v1/messages API).
 #
-#   lets-claude setup              interactive onboarding (start here)
-#   lets-claude [args...]          launch Claude Code (args pass to `claude`,
-#                                  e.g. `lets-claude -p "hello"` for print mode)
-#   lets-claude --url <base> ...   one-off endpoint override
-#   lets-claude --model <id> ...   one-off model override
-#   lets-claude --insecure ...     skip TLS verification (self-signed certs)
-#   lets-claude --verbose ...      show endpoint probing
+#   lets-claude setup                interactive onboarding (start here)
+#   lets-claude setup preset [<name>]  another backend saved under a name;
+#                                    launch it with `lets-claude --<name>`
+#   lets-claude presets              list saved presets
+#   lets-claude install [--dir <path> | --system]
+#                                    make this script the `lets-claude` command
+#                                    (no questions; ~/.local/bin by default)
+#   lets-claude update               replace the installed script with the
+#                                    latest commit on main
+#   lets-claude --version            print the version
+#   lets-claude [args...]            launch Claude Code (args pass to `claude`,
+#                                    e.g. `lets-claude -p "hello"` for print mode)
+#
+# Launch options (before or among claude's own; `--` ends them):
+#   --<preset> | --preset <name>     use a saved preset instead of the config
+#   --url <base>                     one-off endpoint override
+#   --model <id>                     one-off model override
+#   --context <tokens>               one-off context window override
+#   --output-cap <tokens>            one-off output cap override
+#   --insecure                       skip TLS verification (self-signed certs)
+#   --verbose                        show endpoint probing
+#   --dry-run                        print the environment and the command, run nothing
 #
 # What it does at launch:
 #   1. probes your configured endpoints in order, first reachable wins
-#   2. discovers the resident model AND its context window from /v1/models,
-#      then pins CLAUDE_CODE_MAX_CONTEXT_TOKENS so Claude Code never overflows
-#      your server (unknown models are otherwise assumed to have 200k context)
-#   3. exports the ANTHROPIC_* env Claude Code needs and execs `claude`
+#   2. discovers the resident model AND its context window from /v1/models
+#      (a pinned model's own entry when the server lists several)
+#   3. partitions that window: CLAUDE_CODE_MAX_OUTPUT_TOKENS for responses,
+#      CLAUDE_CODE_MAX_CONTEXT_TOKENS for the rest, so a request can never
+#      overflow the server (unknown models are otherwise assumed to have 200k)
+#   4. exports the ANTHROPIC_* env Claude Code needs and execs `claude`
 #
 # Config: ~/.config/lets-claude/config   (created by `lets-claude setup`)
+# Presets: ~/.config/lets-claude/presets/<name>
 # Env overrides: LETS_CLAUDE_ENDPOINTS (space-separated), LETS_CLAUDE_TOKEN,
-#                LETS_CLAUDE_CA (path to a root CA .pem for private TLS)
+#                LETS_CLAUDE_CA (path to a root CA .pem for private TLS),
+#                LETS_CLAUDE_MODEL, LETS_CLAUDE_CONTEXT, LETS_CLAUDE_OUTPUT_CAP
 # Needs: bash >= 3.2 (stock macOS is fine), curl, python3, claude CLI.
 
 set -euo pipefail
+LETS_CLAUDE_VERSION="dev"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lets-claude"
 CONFIG_FILE="${CONFIG_DIR}/config"
+PRESET_DIR="${CONFIG_DIR}/presets"
+UPDATE_REPO="Umutayb/lets-claude"
+UPDATE_GITHUB_API="${LETS_CLAUDE_UPDATE_GITHUB_API:-https://api.github.com}"
+UPDATE_GITHUB_RAW="${LETS_CLAUDE_UPDATE_GITHUB_RAW:-https://raw.githubusercontent.com}"
+CLAUDE_INSTALL_CMD="curl -fsSL https://claude.ai/install.sh | bash"
+DEFAULT_OUTPUT_CAP=32768
 
 VERBOSE=false
 LOG_PREFIX="[lets-claude]"
 log()         { echo "${LOG_PREFIX} ${1}"; }
 log_verbose() { if [ "${VERBOSE}" = "true" ]; then echo "${LOG_PREFIX} ${1}"; fi; }
 log_error()   { echo "${LOG_PREFIX} ERROR: ${1}" >&2; }
+ask()         { printf '%s' "$1"; REPLY=""; read -r REPLY || true; }   # ask <prompt>: the answer in REPLY ("" at EOF)
 
-# ---------------------------------------------------------------- onboarding
-run_setup() {
-    echo ""
-    echo "lets-claude setup — point Claude Code at your own LLM server."
-    echo "Answers are saved to ${CONFIG_FILE} (edit it any time, or re-run setup)."
-    echo ""
-
-    # 1. prerequisites
-    local missing=""
-    command -v curl    >/dev/null || missing="${missing} curl"
-    command -v python3 >/dev/null || missing="${missing} python3"
-    if [ -n "${missing}" ]; then
-        log_error "missing prerequisites:${missing} — install them and re-run setup."
-        exit 1
-    fi
-    if ! command -v claude >/dev/null; then
-        echo "The Claude CLI is not installed. Install it with:"
-        echo "    npm install -g @anthropic-ai/claude-cli"
-        printf "Continue setup anyway? [y/N] "
-        read -r reply; case "${reply}" in y|Y) ;; *) exit 1 ;; esac
-    fi
-
-    # 2. endpoints
-    echo ""
-    echo "Enter your server base URL(s), most-preferred first (no /v1 suffix)."
-    echo "Examples:  http://localhost:8000    https://llm.my-lan.example"
-    echo "You can list several separated by spaces — the first reachable one wins"
-    echo "(useful if the same server has a localhost, LAN, and VPN address)."
-    printf "Endpoints [http://localhost:8000]: "
-    read -r endpoints
-    endpoints="${endpoints:-http://localhost:8000}"
-
-    # 3. token
-    echo ""
-    echo "API token. vLLM without --api-key accepts anything; a placeholder is fine."
-    printf "Token [dummy-key]: "
-    read -r token
-    token="${token:-dummy-key}"
-
-    # 4. CA for private TLS
-    local ca=""
-    case " ${endpoints}" in *" https://"*|" https://"*)
-        echo ""
-        echo "You listed an https endpoint. If it uses a private CA (e.g. mkcert),"
-        echo "Claude Code (Node) needs the root CA file — Node ignores the OS trust store."
-        printf "Path to root CA .pem (empty to skip): "
-        read -r ca
-        if [ -n "${ca}" ] && [ ! -f "${ca}" ]; then
-            log_error "no file at ${ca} — saving anyway; fix it in ${CONFIG_FILE} later."
-        fi ;;
-    esac
-
-    # 5. save config
-    mkdir -p "${CONFIG_DIR}"
-    {
-        echo "# lets-claude configuration (shell syntax). Re-run 'lets-claude setup' to regenerate."
-        echo "ENDPOINTS=\"${endpoints}\""
-        echo "TOKEN=\"${token}\""
-        echo "CA_PATH=\"${ca}\""
-    } > "${CONFIG_FILE}"
-    chmod 600 "${CONFIG_FILE}"
-    echo ""
-    log "saved ${CONFIG_FILE}"
-
-    # 6. register as a command: install + make executable + ensure PATH
-    local self target
-    self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-    echo ""
-    echo "Where should the 'lets-claude' command be installed?"
-    echo "  1) ${HOME}/.local/bin   (this user only — default)"
-    echo "  2) /usr/local/bin       (system-wide, needs sudo)"
-    printf "Choice [1]: "
-    read -r reply
-    if [ "${reply:-1}" = "2" ]; then
-        target="/usr/local/bin/lets-claude"
-        sudo cp "${self}" "${target}" && sudo chmod 755 "${target}"
-        log "installed ${target}"
-    else
-        target="${HOME}/.local/bin/lets-claude"
-        mkdir -p "${HOME}/.local/bin"
-        [ "${self}" = "${target}" ] || cp "${self}" "${target}"
-        chmod +x "${target}"
-        log "installed ${target}"
-        # ensure ~/.local/bin is on PATH — offer to persist it in the shell profile
-        case ":${PATH}:" in
-            *":${HOME}/.local/bin:"*) ;;
-            *)
-                local profile
-                case "$(basename "${SHELL:-/bin/sh}")" in
-                    zsh)  profile="${HOME}/.zshrc" ;;
-                    bash) if [ "$(uname)" = "Darwin" ]; then profile="${HOME}/.bash_profile"; else profile="${HOME}/.bashrc"; fi ;;
-                    *)    profile="" ;;
-                esac
-                echo ""
-                echo "~/.local/bin is not on your PATH, so 'lets-claude' won't be found yet."
-                if [ -n "${profile}" ]; then
-                    printf "Add 'export PATH=\"\$HOME/.local/bin:\$PATH\"' to %s? [Y/n] " "${profile}"
-                    read -r reply
-                    case "${reply}" in n|N)
-                        echo "Add it manually, then restart your shell." ;;
-                    *)
-                        printf '\n# added by lets-claude setup\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "${profile}"
-                        log "PATH line appended to ${profile} — restart your shell (or: source ${profile})" ;;
-                    esac
-                else
-                    echo "Add this line to your shell profile, then restart your shell:"
-                    echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
-                fi ;;
-        esac
-    fi
-    # verify registration
-    if command -v lets-claude >/dev/null 2>&1; then
-        log "command registered: $(command -v lets-claude)"
-    else
-        log "command will be available in a fresh shell."
-    fi
-
-    # 7. live test
-    echo ""
-    printf "Probe the server now? [Y/n] "
-    read -r reply; case "${reply}" in n|N) echo "Setup done. Run: lets-claude"; offer_fresh_shell; exit 0 ;; esac
-    TOKEN="${token}"; CA_FOUND=""; [ -f "${ca}" ] && CA_FOUND="${ca}"
-    local found=""
-    for cand in ${endpoints}; do
-        if probe "${cand%/}" > "${PROBE_OUT}"; then found="${cand%/}"; MODELS_JSON="$(cat "${PROBE_OUT}")"; break; fi
-        echo "  ${cand}: ${PROBE_ERR}"
-    done
-    if [ -z "${found}" ]; then
-        log_error "no endpoint reachable right now — config saved; check the server and try 'lets-claude --verbose'."
-        offer_fresh_shell
-        exit 1
-    fi
-    local info
-    info="$(printf '%s' "${MODELS_JSON}" | python3 -c '
-import json, sys
-d = (json.load(sys.stdin).get("data") or [{}])[0]
-print(d.get("id","?"), "| context:", d.get("max_model_len","?"))' 2>/dev/null || echo "?")"
-    log "reachable: ${found}"
-    log "resident model: ${info}"
-    echo ""
-    echo "All set. Run:  lets-claude          (interactive session)"
-    echo "          or:  lets-claude -p \"hi\"  (one-shot print mode)"
-    offer_fresh_shell
-    exit 0
+# The default output cap never takes more than a quarter of the window, so a
+# 32k (or smaller) server still leaves room for input. A pinned cap is used
+# as given.
+default_output_cap() {  # default_output_cap <context>
+    local q=$(( $1 / 4 ))
+    if [ "${q}" -lt "${DEFAULT_OUTPUT_CAP}" ]; then echo "${q}"; else echo "${DEFAULT_OUTPUT_CAP}"; fi
 }
-
-# The parent shell caches its command/completion tables at startup, so a
-# just-installed command isn't tab-completable there. A child process cannot
-# refresh the parent — but we can hand the user a fresh login shell instead.
-offer_fresh_shell() {
-    if [ -t 0 ]; then
-        printf "Open a refreshed shell now so 'lets-claude' + tab-completion work immediately? [Y/n] "
-        read -r reply
-        case "${reply}" in
-            n|N) echo "OK — run 'rehash' (zsh) / 'hash -r' (bash), or open a new terminal." ;;
-            *)   exec "${SHELL:-/bin/sh}" -l ;;
-        esac
-    else
-        echo "Note: run 'rehash' (zsh) / 'hash -r' (bash) or open a new terminal for tab-completion."
-    fi
-}
+is_count() { case "$1" in ""|*[!0-9]*) return 1 ;; esac; return 0; }   # a positive whole number
 
 # ------------------------------------------------------------------ probing
+# The probe is PERMISSIVE over TLS on purpose: it runs against every
+# configured endpoint (first reachable wins), so a strict check here would
+# wrongly kill LAN/VPN fallbacks. Certificate trust is enforced separately,
+# before launch, for the endpoint that won.
 tls_args_for() {
     case "$1" in
-        https://*)
-            if   [ -n "${CA_FOUND}" ];     then echo "--cacert|${CA_FOUND}"
-            elif [ "${INSECURE:-false}" = true ]; then echo "-k"
-            else echo "-k"   # permissive probe; trust is enforced before launch
-            fi ;;
+        https://*) if [ -n "${CA_FOUND:-}" ]; then echo "--cacert|${CA_FOUND}"; else echo "-k"; fi ;;
         *) echo "" ;;
     esac
+}
+
+# Accepts "10.0.0.5/vllm", "llm.example.com", "http://host:8000/v1", ... A
+# missing scheme is filled in: IP addresses, localhost, bare hostnames and
+# *.local (mDNS) get http:// (no public cert can exist for them); other
+# domain names get https://. A trailing / or /v1 is dropped.
+normalize_endpoint() {  # normalize_endpoint <url> -> the normalized base URL
+    local u="${1%/}" host
+    u="${u%/v1}"
+    case "${u}" in
+        *://*) ;;
+        *)
+            host="${u%%/*}"
+            case "${host}" in \[*) ;; *) host="${host%%:*}" ;; esac   # strip :port, not an IPv6 literal's
+            case "${host}" in
+                \[*|localhost|*.local) u="http://${u}" ;;
+                *[!0-9.]*) case "${host}" in *.*) u="https://${u}" ;; *) u="http://${u}" ;; esac ;;
+                *) u="http://${u}" ;;                                  # IPv4 address
+            esac ;;
+    esac
+    printf '%s\n' "${u}"
+}
+normalize_endpoints() {  # normalize_endpoints "<url> <url> ..." -> space-separated
+    local out="" e
+    for e in $1; do out="${out:+${out} }$(normalize_endpoint "${e}")"; done
+    printf '%s\n' "${out}"
 }
 
 PROBE_ERR=""
 PROBE_OUT="${TMPDIR:-/tmp}/.lets-claude-probe.$$"
 trap 'rm -f "${PROBE_OUT}"' EXIT
 probe() {  # probe <base-url> -> prints /v1/models JSON on success; PROBE_ERR explains failure
-    local base="$1" tls rc; tls="$(tls_args_for "$base")"
+    local base="$1" tls rc code; tls="$(tls_args_for "$base")"
     local IFS='|'; # shellcheck disable=SC2086
     if curl -sf --max-time 4 ${tls:+$tls} -H "Authorization: Bearer ${TOKEN}" "${base}/v1/models" 2>/dev/null; then
         PROBE_ERR=""; return 0
@@ -226,72 +126,595 @@ probe() {  # probe <base-url> -> prints /v1/models JSON on success; PROBE_ERR ex
         28) PROBE_ERR="timed out (host unreachable / wrong IP?)" ;;
         35) PROBE_ERR="TLS handshake failed" ;;
         60) PROBE_ERR="TLS certificate not trusted" ;;
-        22) PROBE_ERR="HTTP error from server (4xx/5xx)" ;;
+        22) code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 ${tls:+$tls} \
+                -H "Authorization: Bearer ${TOKEN}" "${base}/v1/models" 2>/dev/null)" || true
+            case "${code}" in
+                401)         PROBE_ERR="HTTP 401: token rejected" ;;
+                403)         PROBE_ERR="HTTP 403: forbidden (proxy doesn't allow this network, or bad token)" ;;
+                404)         PROBE_ERR="HTTP 404: no /v1/models here (wrong base URL/path?)" ;;
+                502|503|504) PROBE_ERR="HTTP ${code}: proxy is up but the model server behind it is down" ;;
+                *)           PROBE_ERR="HTTP error ${code:-4xx/5xx} from server" ;;
+            esac ;;
         *)  PROBE_ERR="curl exit ${rc}" ;;
     esac
     return "${rc}"
 }
 
-# --------------------------------------------------------------------- main
-[ "${1:-}" = "setup" ] && { CA_FOUND=""; TOKEN="dummy-key"; run_setup; }
+# Claude Code talks to /v1/messages, which /v1/models says nothing about: one
+# minimal request (1 output token) tells whether the server speaks it.
+# MSG_ERR explains a failure.
+probe_messages() {  # probe_messages <base-url> <model>
+    local tls code body; tls="$(tls_args_for "$1")"
+    body="$(python3 -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}))' "$2")"
+    local IFS='|'; # shellcheck disable=SC2086
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 ${tls:+$tls} -H "x-api-key: ${TOKEN}" \
+        -H "Authorization: Bearer ${TOKEN}" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
+        -d "${body}" "$1/v1/messages" 2>/dev/null)" || true
+    case "${code}" in
+        200)         MSG_ERR=""; return 0 ;;
+        404|405|501) MSG_ERR="HTTP ${code}: this server has no Anthropic /v1/messages API (vLLM: a recent release serves it; check its docs)" ;;
+        000|"")      MSG_ERR="no answer within 60 s" ;;
+        *)           MSG_ERR="HTTP ${code} from /v1/messages" ;;
+    esac
+    return 1
+}
 
-# load config
-ENDPOINTS=""
-TOKEN="dummy-key"
-CA_PATH=""
+# The /v1/models entry for a model: the pinned one when the server lists it
+# (a gateway lists hundreds), else the first. Prints <id>|<context>|<listed:
+# 1|0>; context is vLLM's max_model_len or the context_length gateways
+# report, empty when neither is there. A LoRA adapter's entry has no
+# max_model_len, only its base as "parent": it runs in the base's window.
+model_entry() {  # model_entry <pinned-model-or-empty>  (models JSON on stdin)
+    python3 -c '
+import json, sys
+want = sys.argv[1]
+data = json.load(sys.stdin).get("data") or [{}]
+d = next((m for m in data if m.get("id") == want), None) if want else None
+listed = "0" if want and d is None else "1"
+d = d or data[0]
+ctx = lambda m: m.get("max_model_len") or m.get("context_length") or ""
+base = next((m for m in data if d.get("parent") and m.get("id") == d.get("parent")), {})
+print("%s|%s|%s" % (d.get("id", ""), ctx(d) or ctx(base), listed))' "$1" 2>/dev/null
+}
+
+# What a served name stands for when the server says so and it differs: vLLM
+# gives each entry its "root" (where it was loaded from) and an adapter its
+# "parent". A box serving its model under a fixed name still shows which
+# model it is. Prints nothing when there is nothing more to say.
+model_real() {  # model_real <model>  (models JSON on stdin)
+    python3 -c '
+import json, sys
+want = sys.argv[1]
+d = next((m for m in json.load(sys.stdin).get("data") or [] if m.get("id") == want), None)
+if d:
+    leaf = lambda p: str(p or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    root, parent = leaf(d.get("root")), str(d.get("parent") or "")
+    same = lambda a, b: a.lower() == b.lower() or a.lower() == leaf(b).lower()
+    parts = [x for x in (parent, root) if x and not same(x, want)]
+    if len(parts) == 2 and same(parts[1], parts[0]): parts = parts[:1]
+    print(" + ".join(parts))' "$1" 2>/dev/null
+}
+
+model_ids() { python3 -c 'import json, sys; print("\n".join(m.get("id", "") for m in json.load(sys.stdin).get("data") or []))' 2>/dev/null; }
+
+# probe_first "<endpoints>": the first reachable one in FOUND (its models in
+# MODELS_JSON); each failure printed with its reason
+probe_first() {
+    local cand
+    FOUND=""; MODELS_JSON=""
+    for cand in $1; do
+        if probe "${cand}" > "${PROBE_OUT}"; then FOUND="${cand}"; MODELS_JSON="$(cat "${PROBE_OUT}")"; return 0; fi
+        echo "  ${cand}: ${PROBE_ERR}"
+    done
+    return 1
+}
+
+# ----------------------------------------------------------------- install
+# `lets-claude install` makes this script the `lets-claude` command: what is
+# on PATH decides where it goes.
+#   * a copied script (not this file): replaced where it is
+#   * a git checkout: refused, `git pull` is the update there
+#   * nothing: copied to ~/.local/bin (--dir <path>: there; --system: /usr/local/bin)
+# Replacing is a rename in the target's directory, so a lets-claude that is
+# running keeps reading the file it started from.
+script_real() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+# find_installed <real path of this script>: INST_KIND none | self | copy |
+# checkout; INST_PATH as PATH finds it; INST_REAL the file behind it
+find_installed() {
+    local out
+    INST_KIND=none; INST_PATH=""; INST_REAL=""
+    out="$(python3 -c '
+import os, sys
+me, found, is_self = os.path.realpath(sys.argv[1]), None, False
+for d in os.environ.get("PATH", "").split(os.pathsep):
+    p = os.path.join(d, "lets-claude") if d else ""
+    if not p or not os.path.isfile(p) or not os.access(p, os.X_OK): continue
+    r = os.path.realpath(p)
+    if r == me:
+        is_self = True; continue
+    kind = "checkout" if os.path.exists(os.path.join(os.path.dirname(r), ".git")) else "copy"
+    found = (kind, p, r); break
+print("\t".join(found) if found else "self" if is_self else "none")' "$1")" || return 0
+    IFS=$'\t' read -r INST_KIND INST_PATH INST_REAL <<< "${out}"
+    if [ "${INST_KIND}" = self ]; then INST_PATH="$1"; INST_REAL="$1"; fi
+    return 0
+}
+installed_version() { "$1" --version 2>/dev/null | sed -n 's/^lets-claude //p' | head -n 1 || true; }
+replace_script() {  # replace_script <new> <target>
+    local new="$1" target="$2" dir tmp
+    dir="$(dirname "$2")"; tmp="${dir}/.lets-claude.update.$$"
+    if [ -w "${dir}" ]; then
+        cp "${new}" "${tmp}" && chmod 755 "${tmp}" && mv -f "${tmp}" "${target}" \
+            || { rm -f "${tmp}"; log_error "could not replace ${target}."; return 1; }
+    elif command -v sudo >/dev/null 2>&1; then
+        log "${dir} is not writable — using sudo to replace ${target}"
+        sudo install -m 755 "${new}" "${tmp}" && sudo mv -f "${tmp}" "${target}" \
+            || { log_error "could not replace ${target}."; return 1; }
+    else
+        log_error "${dir} is not writable — re-run as a user who can write ${target}."
+        return 1
+    fi
+}
+# install_command [<dir>]: 0 when the command is there afterwards; INSTALLED is its path
+install_command() {
+    local dir="${1:-}" self target old=""
+    INSTALLED=""
+    self="$(script_real "$0")"
+    if [ -n "${dir}" ]; then
+        mkdir -p "${dir}" 2>/dev/null || sudo mkdir -p "${dir}" || { log_error "could not create ${dir}."; return 1; }
+        target="$(cd "${dir}" && pwd)/lets-claude"
+    else
+        find_installed "${self}"
+        case "${INST_KIND}" in
+            copy|self) target="${INST_REAL}"; INSTALLED="${INST_PATH}" ;;
+            checkout)  log_error "${INST_REAL} is a git checkout — update it with: git -C $(dirname "${INST_REAL}") pull  (a copy elsewhere: lets-claude install --dir <path>)"
+                       return 1 ;;
+            *)         target="${HOME}/.local/bin/lets-claude"
+                       mkdir -p "${HOME}/.local/bin" || { log_error "could not create ${HOME}/.local/bin."; return 1; } ;;
+        esac
+    fi
+    [ -n "${INSTALLED}" ] || INSTALLED="${target}"
+    if [ "${self}" -ef "${target}" ]; then
+        chmod +x "${target}" 2>/dev/null || true
+        log "this is the installed command: ${target} (${LETS_CLAUDE_VERSION})"
+        return 0
+    fi
+    if [ -f "${target}" ]; then
+        if cmp -s "${self}" "${target}" && [ -x "${target}" ]; then log "already installed: ${target} (${LETS_CLAUDE_VERSION})"; return 0; fi
+        old="$(installed_version "${target}")"
+    fi
+    bash -n "${self}" 2>/dev/null || { log_error "${self} does not parse as bash — not installed."; return 1; }
+    replace_script "${self}" "${target}" || return 1
+    if [ -n "${old}" ]; then log "replaced ${target}: ${old} -> ${LETS_CLAUDE_VERSION}"; else log "installed ${target} (${LETS_CLAUDE_VERSION})"; fi
+}
+path_line() {  # path_line <dir>: the profile line that puts it on PATH
+    if [ "$1" = "${HOME}/.local/bin" ]; then printf 'export PATH="$HOME/.local/bin:$PATH"\n'; else printf 'export PATH="%s:$PATH"\n' "$1"; fi
+}
+on_path() { case ":${PATH}:" in *":$1:"*) return 0 ;; esac; return 1; }
+shell_profile() {  # the profile the login shell reads, or "" when unknown
+    case "$(basename "${SHELL:-/bin/sh}")" in
+        zsh)  echo "${HOME}/.zshrc" ;;
+        bash) if [ "$(uname)" = "Darwin" ]; then echo "${HOME}/.bash_profile"; else echo "${HOME}/.bashrc"; fi ;;
+        *)    echo "" ;;
+    esac
+}
+run_install() {  # run_install [--dir <path> | --system]
+    local dir=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dir)    [ -n "${2:-}" ] || { log_error "usage: lets-claude install [--dir <path> | --system]"; exit 1; }; dir="$2"; shift 2 ;;
+            --dir=?*) dir="${1#--dir=}"; shift ;;
+            --system) dir="/usr/local/bin"; shift ;;
+            *) log_error "usage: lets-claude install [--dir <path> | --system]"; exit 1 ;;
+        esac
+    done
+    command -v python3 >/dev/null || { log_error "python3 not found."; exit 1; }
+    install_command "${dir}" || exit 1
+    if ! on_path "$(dirname "${INSTALLED}")"; then
+        log "$(dirname "${INSTALLED}") is not on your PATH yet: add this line to your shell profile, then open a new shell:"
+        echo "    $(path_line "$(dirname "${INSTALLED}")")"
+    fi
+    [ -f "${CONFIG_FILE}" ] || log "next: lets-claude setup"
+    exit 0
+}
+
+# ------------------------------------------------------------------ update
+# `lets-claude update` replaces the installed script (or this one) with the
+# file at the latest commit on main: downloaded pinned to that commit,
+# checked to be a bash script that parses, stamped with main-<commit>, and
+# moved into place by rename. A git checkout is refused.
+run_update() {
+    local self json sha new_version tmp old
+    command -v curl    >/dev/null || { log_error "curl not found."; exit 1; }
+    command -v python3 >/dev/null || { log_error "python3 not found."; exit 1; }
+    self="$(script_real "$0")"
+    find_installed "${self}"
+    case "${INST_KIND}" in copy) self="${INST_REAL}" ;; esac   # the command on PATH, when this is another copy
+    if [ -e "$(dirname "${self}")/.git" ]; then
+        log_error "${self} is a git checkout — update it with: git -C $(dirname "${self}") pull"
+        exit 1
+    fi
+    json="$(curl -sfL --max-time 30 -H "Accept: application/vnd.github+json" "${UPDATE_GITHUB_API}/repos/${UPDATE_REPO}/commits/main")" \
+        || { log_error "could not read the latest commit on main from ${UPDATE_GITHUB_API}."; exit 1; }
+    sha="$(printf '%s' "${json}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])')" \
+        || { log_error "unexpected answer from ${UPDATE_GITHUB_API}."; exit 1; }
+    new_version="main-$(printf '%.7s' "${sha}")"
+    old="$(installed_version "${self}")"
+    if [ "${new_version}" = "${old}" ]; then log "already up to date (${new_version})."; exit 0; fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/lets-claude-update.XXXXXX")"
+    trap 'rm -rf "${tmp}"; rm -f "${PROBE_OUT}"' EXIT
+    log "downloading lets-claude at main ($(printf '%.7s' "${sha}")) ..."
+    curl -sfL --max-time 120 -o "${tmp}/new" "${UPDATE_GITHUB_RAW}/${UPDATE_REPO}/${sha}/lets-claude" \
+        || { log_error "download failed: ${UPDATE_GITHUB_RAW}/${UPDATE_REPO}/${sha}/lets-claude"; exit 1; }
+    head -n 1 "${tmp}/new" | grep -q '^#!.*bash' && bash -n "${tmp}/new" 2>/dev/null \
+        || { log_error "the downloaded lets-claude is not a valid script — not installed."; exit 1; }
+    python3 - "${tmp}/new" "${new_version}" <<'PY'
+import re, sys
+p, v = sys.argv[1], sys.argv[2]
+s = open(p, encoding="utf-8").read()
+s, n = re.subn(r'(?m)^LETS_CLAUDE_VERSION=.*$', 'LETS_CLAUDE_VERSION="%s"' % v, s, count=1)
+if n == 0:  # a version from before the stamp existed
+    s = s.replace("\nset -euo pipefail\n", '\nset -euo pipefail\nLETS_CLAUDE_VERSION="%s"\n' % v, 1)
+open(p, "w", encoding="utf-8", newline="\n").write(s)
+PY
+    replace_script "${tmp}/new" "${self}" || exit 1
+    log "updated ${self}: ${old:-unknown} -> ${new_version}"
+    exit 0
+}
+
+# ---------------------------------------------------------------- onboarding
+# Claude Code itself: offered to be installed with the official installer
+# when missing (a yes first; a non-interactive run only gets the command).
+ensure_claude() {
+    command -v claude >/dev/null 2>&1 && return 0
+    log "Claude Code (the 'claude' command) is not installed."
+    log "install command: ${CLAUDE_INSTALL_CMD}   (or: npm install -g @anthropic-ai/claude-code)"
+    [ -t 0 ] || { log_error "non-interactive session — run the command above yourself, then re-run setup."; return 1; }
+    ask "Install it now? [Y/n] "
+    case "${REPLY}" in [Nn]*) log "skipped — install it (command above) before your first launch."; return 0 ;; esac
+    bash -c "${CLAUDE_INSTALL_CMD}" || { log_error "the installer failed — see its output above."; return 1; }
+    command -v claude >/dev/null 2>&1 || log "installed, but 'claude' is not on this shell's PATH yet — a fresh shell (offered at the end) finds it."
+}
+
+# setup_kept <file> <KEY>: a value set by hand in an existing config, kept
+setup_kept() {
+    [ -f "$1" ] || return 0
+    sed -n "s/^$2=\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*\$/\1/p" "$1" 2>/dev/null | tail -n 1
+}
+
+# ask_backend <file>: endpoints, token and CA into S_ENDPOINTS, S_TOKEN, S_CA;
+# the pins an existing <file> has (MODEL, CONTEXT, OUTPUT_CAP) into S_*
+ask_backend() {
+    S_MODEL="$(setup_kept "$1" MODEL)"; S_CONTEXT="$(setup_kept "$1" CONTEXT)"; S_OUTPUT_CAP="$(setup_kept "$1" OUTPUT_CAP)"
+    echo ""
+    echo "Enter your server base URL(s), most-preferred first (no /v1 suffix)."
+    echo "No scheme? IPs, localhost and *.local get http://, domains get https://."
+    echo "Examples:  http://localhost:8000    https://llm.my-lan.example"
+    echo "You can list several separated by spaces — the first reachable one wins"
+    echo "(useful if the same server has a localhost, LAN, and VPN address)."
+    ask "Endpoints [http://localhost:8000]: "
+    S_ENDPOINTS="$(normalize_endpoints "${REPLY:-http://localhost:8000}")"
+    echo "Using: ${S_ENDPOINTS}"
+    echo ""
+    echo "API token. vLLM without --api-key accepts anything; a placeholder is fine."
+    ask "Token [dummy-key]: "
+    S_TOKEN="${REPLY:-dummy-key}"
+    S_CA=""
+    case " ${S_ENDPOINTS}" in *" https://"*)
+        echo ""
+        echo "You listed an https endpoint. If it uses a private CA (e.g. mkcert),"
+        echo "Claude Code (Node) needs the root CA file — Node ignores the OS trust store."
+        ask "Path to root CA .pem (empty to skip): "
+        S_CA="${REPLY}"
+        if [ -n "${S_CA}" ] && [ ! -f "${S_CA}" ]; then log_error "no file at ${S_CA} — saving anyway; fix it in $1 later."; fi ;;
+    esac
+}
+
+emit_backend() {  # emit_backend <file> <header line>: S_* written to <file> (mode 600, by rename)
+    local tmp; mkdir -p "$(dirname "$1")"; tmp="$(mktemp "$1.XXXXXX")"
+    {
+        echo "# $2"
+        echo "ENDPOINTS=\"${S_ENDPOINTS}\""
+        echo "TOKEN=\"${S_TOKEN}\""
+        echo "CA_PATH=\"${S_CA}\""
+        echo ""
+        echo "# Pins (empty = discovered from /v1/models at launch). MODEL: the model"
+        echo "# id to use (a server listing several); CONTEXT: the server's window when"
+        echo "# /v1/models doesn't report it; OUTPUT_CAP: tokens reserved for responses"
+        echo "# (default: 32768, at most a quarter of the window). Kept by setup."
+        echo "MODEL=\"${S_MODEL}\""
+        echo "CONTEXT=\"${S_CONTEXT}\""
+        echo "OUTPUT_CAP=\"${S_OUTPUT_CAP}\""
+    } > "${tmp}"
+    chmod 600 "${tmp}"
+    mv -f "${tmp}" "$1"
+}
+
+# check_backend <file> <launch hint>: probes S_ENDPOINTS, picks the model
+# (asked when the server lists several and none is pinned), saves the pin,
+# checks /v1/messages. 0 when all of it worked.
+check_backend() {
+    local entry ids n listed
+    TOKEN="${S_TOKEN}"; CA_FOUND=""; [ -f "${S_CA}" ] && CA_FOUND="${S_CA}"
+    if ! probe_first "${S_ENDPOINTS}"; then
+        log_error "no endpoint reachable right now — config saved; check the server and try '$2 --verbose'."
+        return 1
+    fi
+    log "reachable: ${FOUND}"
+    ids="$(printf '%s' "${MODELS_JSON}" | model_ids)"
+    n="$(printf '%s\n' "${ids}" | grep -c . || true)"
+    if [ -z "${S_MODEL}" ] && [ "${n}" -gt 1 ] && [ -t 0 ]; then
+        echo ""
+        echo "The server lists ${n} models:"
+        printf '%s\n' "${ids}" | head -n 20 | sed 's/^/    /'
+        [ "${n}" -le 20 ] || echo "    ... ($(( n - 20 )) more)"
+        ask "Model to use [$(printf '%s\n' "${ids}" | head -n 1)]: "
+        S_MODEL="${REPLY}"
+    fi
+    entry="$(printf '%s' "${MODELS_JSON}" | model_entry "${S_MODEL}")" || entry=""
+    listed="${entry##*|}"
+    if [ -z "${S_MODEL}" ] && [ "${n}" -gt 1 ]; then S_MODEL="${entry%%|*}"; fi   # several listed: pin the one in use
+    entry="${entry#*|}"
+    local id="${S_MODEL:-$(printf '%s' "${MODELS_JSON}" | model_entry "" | cut -d'|' -f1)}" ctx="${entry%%|*}"
+    if [ "${listed}" != 1 ]; then
+        log "note: ${FOUND} does not list ${S_MODEL}; check the id (launches will fail if the server doesn't serve it)."
+        ctx=""
+    fi
+    local real; real="$(printf '%s' "${MODELS_JSON}" | model_real "${id}")" || real=""
+    log "model: ${id}${real:+ (${real})} | context: ${ctx:-not reported — set CONTEXT in $1}"
+    emit_backend "$1" "${EMIT_HEADER}"
+    if probe_messages "${FOUND}" "${id}"; then
+        log "/v1/messages: answers (Claude Code can talk to it)"
+    else
+        log_error "/v1/messages: ${MSG_ERR}"
+        log_error "the config is saved, but Claude Code cannot work with this server until /v1/messages answers."
+        return 1
+    fi
+}
+
+# The parent shell caches its command/completion tables at startup, so a
+# just-installed command isn't tab-completable there. A child process cannot
+# refresh the parent — but we can hand the user a fresh login shell instead.
+offer_fresh_shell() {
+    if [ -t 0 ]; then
+        ask "Open a refreshed shell now so 'lets-claude' + tab-completion work immediately? [Y/n] "
+        case "${REPLY}" in
+            n|N) echo "OK — run 'rehash' (zsh) / 'hash -r' (bash), or open a new terminal." ;;
+            *)   exec "${SHELL:-/bin/sh}" -l ;;
+        esac
+    else
+        echo "Note: run 'rehash' (zsh) / 'hash -r' (bash) or open a new terminal for tab-completion."
+    fi
+}
+
+run_setup() {
+    echo ""
+    echo "lets-claude setup — point Claude Code at your own LLM server."
+    echo "Answers are saved to ${CONFIG_FILE} (edit it any time, or re-run setup)."
+    echo ""
+
+    # 1. prerequisites, then Claude Code itself
+    local missing="" profile bindir
+    command -v curl    >/dev/null || missing="${missing} curl"
+    command -v python3 >/dev/null || missing="${missing} python3"
+    if [ -n "${missing}" ]; then
+        log_error "missing prerequisites:${missing} — install them and re-run setup."
+        exit 1
+    fi
+    ensure_claude || exit 1
+
+    # 2. the server: endpoints, token, CA; saved (pins set by hand are kept)
+    ask_backend "${CONFIG_FILE}"
+    EMIT_HEADER="lets-claude configuration (shell syntax). Re-run 'lets-claude setup' to regenerate."
+    emit_backend "${CONFIG_FILE}" "${EMIT_HEADER}"
+    echo ""
+    log "saved ${CONFIG_FILE}"
+
+    # 3. register as a command: where (when nothing is installed yet), then PATH
+    echo ""
+    find_installed "$(script_real "$0")"
+    local where=""
+    if [ "${INST_KIND}" = none ]; then
+        echo "Where should the 'lets-claude' command be installed?"
+        echo "  1) ${HOME}/.local/bin   (this user only — default)"
+        echo "  2) /usr/local/bin       (system-wide, needs sudo)"
+        ask "Choice [1]: "
+        [ "${REPLY:-1}" != "2" ] || where="/usr/local/bin"
+    fi
+    if ! install_command "${where}"; then
+        log "the lets-claude command was not installed (see above); the configuration is saved. Later: lets-claude install"
+    elif ! on_path "$(dirname "${INSTALLED}")"; then
+        bindir="$(dirname "${INSTALLED}")"; profile="$(shell_profile)"
+        echo ""
+        echo "${bindir} is not on your PATH, so 'lets-claude' won't be found yet."
+        if [ -n "${profile}" ]; then
+            ask "Add '$(path_line "${bindir}")' to ${profile}? [Y/n] "
+            case "${REPLY}" in
+                n|N) echo "Add it manually, then restart your shell." ;;
+                *)   printf '\n# added by lets-claude setup\n%s\n' "$(path_line "${bindir}")" >> "${profile}"
+                     log "PATH line appended to ${profile} — restart your shell (or: source ${profile})" ;;
+            esac
+        else
+            echo "Add this line to your shell profile, then restart your shell:"
+            echo "    $(path_line "${bindir}")"
+        fi
+    fi
+
+    # 4. live check: reachable endpoint, the model, /v1/messages
+    echo ""
+    ask "Probe the server now? [Y/n] "
+    case "${REPLY}" in n|N) echo "Setup done. Run: lets-claude"; offer_fresh_shell; exit 0 ;; esac
+    check_backend "${CONFIG_FILE}" "lets-claude" || { offer_fresh_shell; exit 1; }
+    echo ""
+    echo "All set. Run:  lets-claude          (interactive session)"
+    echo "          or:  lets-claude -p \"hi\"  (one-shot print mode)"
+    offer_fresh_shell
+    exit 0
+}
+
+# ------------------------------------------------------------------ presets
+# A preset is another backend saved under a name: a file in PRESET_DIR with
+# the config's keys, sourced on top of the config when the launch names it
+# (--<name> or --preset <name>).
+PRESET_RESERVED="url model context output-cap insecure verbose debug dry-run help preset version"
+preset_name_ok() {  # preset_name_ok <name> -> 0 when usable as --<name>
+    case "$1" in ""|[!a-z0-9]*|*[!a-z0-9_-]*) return 1 ;; esac
+    case " ${PRESET_RESERVED} " in *" $1 "*) return 1 ;; esac
+    return 0
+}
+preset_names() {
+    local f out=""
+    for f in "${PRESET_DIR}"/*; do
+        [ -f "${f}" ] && preset_name_ok "$(basename "${f}")" && out="${out:+${out} }$(basename "${f}")"
+    done
+    printf '%s' "${out}"
+}
+list_presets() {
+    local n
+    [ -n "$(preset_names)" ] || { echo "No presets yet. Add one with:  lets-claude setup preset <name>"; exit 0; }
+    echo "Presets (${PRESET_DIR}):"
+    for n in $(preset_names); do
+        # shellcheck disable=SC1090
+        ( ENDPOINTS=""; MODEL=""; . "${PRESET_DIR}/${n}"
+          printf '  lets-claude --%-16s %s%s\n' "${n}" "${ENDPOINTS}" "${MODEL:+   model: ${MODEL}}" )
+    done
+    exit 0
+}
+run_preset_setup() {  # run_preset_setup [<name>]
+    local name="${1:-}" file why
+    command -v curl    >/dev/null || { log_error "curl not found."; exit 1; }
+    command -v python3 >/dev/null || { log_error "python3 not found."; exit 1; }
+    echo ""
+    echo "lets-claude setup preset — save another backend (server, token, model)"
+    echo "under a name, launched with  lets-claude --<name>."
+    while :; do
+        if [ -z "${name}" ]; then
+            [ -z "$(preset_names)" ] || echo "Saved presets: $(preset_names)"
+            ask "Preset name (e.g. openrouter, laptop): "; name="${REPLY}"
+        fi
+        why=""
+        if [ -z "${name}" ]; then why="a name is needed"
+        elif ! preset_name_ok "${name}"; then
+            case " ${PRESET_RESERVED} " in
+                *" ${name} "*) why="--${name} is already a lets-claude option" ;;
+                *)             why="names start with a-z or 0-9 and use only a-z, 0-9, - and _" ;;
+            esac
+        elif command -v claude >/dev/null 2>&1 && claude --help 2>/dev/null | grep -qE -- "(^|[[:space:],])--${name}([[:space:],=]|\$)"; then
+            why="--${name} is a Claude Code option, so lets-claude passes it on to claude"
+        fi
+        [ -n "${why}" ] || break
+        log_error "can't use '${name}': ${why} — pick another name."
+        [ -t 0 ] || exit 1
+        name=""
+    done
+    file="${PRESET_DIR}/${name}"
+    if [ -f "${file}" ]; then
+        ask "A preset named '${name}' exists. Replace it? [y/N] "
+        case "${REPLY}" in y|Y|yes|YES) ;; *) echo "Kept the existing preset."; exit 0 ;; esac
+    fi
+    ask_backend "${file}"
+    EMIT_HEADER="lets-claude preset '${name}' (shell syntax), applied on top of ${CONFIG_FILE}: launch with  lets-claude --${name}"
+    emit_backend "${file}" "${EMIT_HEADER}"
+    echo ""
+    log "saved ${file}"
+    echo ""
+    ask "Probe the server now? [Y/n] "
+    case "${REPLY}" in n|N) echo "Preset saved. Run:  lets-claude --${name}"; exit 0 ;; esac
+    check_backend "${file}" "lets-claude --${name}" || exit 1
+    echo ""
+    echo "All set. Run:  lets-claude --${name}"
+    exit 0
+}
+
+# --------------------------------------------------------------------- main
+TOKEN="dummy-key"; CA_FOUND=""
+case "${1:-}" in
+    setup)
+        case "${2:-}" in
+            "")               run_setup ;;
+            preset|--preset)  run_preset_setup "${3:-}" ;;
+            *) log_error "usage: lets-claude setup | setup preset [<name>]"; exit 1 ;;
+        esac ;;
+    presets)          list_presets ;;
+    install)          shift; run_install "$@" ;;
+    update|upgrade)   run_update ;;
+    --version|-V)     echo "lets-claude ${LETS_CLAUDE_VERSION}"; exit 0 ;;
+esac
+
+# load config (defaults, then file, then preset, then env overrides)
+ENDPOINTS=""; CA_PATH=""; MODEL=""; CONTEXT=""; OUTPUT_CAP=""
 # shellcheck disable=SC1090
 [ -f "${CONFIG_FILE}" ] && . "${CONFIG_FILE}"
+
+PRESET=""; MODEL_OVERRIDE=""; URL_OVERRIDE=""; CONTEXT_OVERRIDE=""; CAP_OVERRIDE=""
+INSECURE=false; DRY_RUN=false
+PASSTHROUGH=()
+need_arg() { [ -n "${2:-}" ] || { log_error "$1 requires an argument."; exit 1; }; }
+while [ $# -gt 0 ]; do
+    case $1 in
+        --)           PASSTHROUGH+=("$@"); break ;;
+        --url)        need_arg "$@"; URL_OVERRIDE="$2"; shift 2 ;;
+        --model)      need_arg "$@"; MODEL_OVERRIDE="$2"; shift 2 ;;
+        --context)    need_arg "$@"; CONTEXT_OVERRIDE="$2"; shift 2 ;;
+        --output-cap) need_arg "$@"; CAP_OVERRIDE="$2"; shift 2 ;;
+        --preset)     need_arg "$@"; PRESET="$2"; shift 2 ;;
+        --insecure)   INSECURE=true; shift ;;
+        --verbose|--debug) VERBOSE=true; shift ;;
+        --dry-run)    DRY_RUN=true; shift ;;
+        -h|--help)    awk 'NR > 2 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
+        --?*)         if preset_name_ok "${1#--}" && [ -f "${PRESET_DIR}/${1#--}" ]; then PRESET="${1#--}"; else PASSTHROUGH+=("$1"); fi
+                      shift ;;
+        *)            PASSTHROUGH+=("$1"); shift ;;
+    esac
+done
+if [ -n "${PRESET}" ]; then
+    if ! preset_name_ok "${PRESET}" || [ ! -f "${PRESET_DIR}/${PRESET}" ]; then
+        log_error "no preset named '${PRESET}' (saved: $(preset_names | sed 's/^$/none/')) — add it with: lets-claude setup preset ${PRESET}"
+        exit 1
+    fi
+    CONFIG_FILE="${PRESET_DIR}/${PRESET}"   # pins named in messages below go here
+    MODEL=""; CONTEXT=""; OUTPUT_CAP=""     # the config's pins belong to its server
+    # shellcheck disable=SC1090
+    . "${CONFIG_FILE}"
+fi
 ENDPOINTS="${LETS_CLAUDE_ENDPOINTS:-${ENDPOINTS}}"
 TOKEN="${LETS_CLAUDE_TOKEN:-${TOKEN}}"
 CA_PATH="${LETS_CLAUDE_CA:-${CA_PATH}}"
-
-MODEL_OVERRIDE=""
-URL_OVERRIDE=""
-INSECURE=false
-PASSTHROUGH=()
-while [ $# -gt 0 ]; do
-    case $1 in
-        --url)      [ -n "${2:-}" ] || { log_error "--url requires an argument."; exit 1; }
-                    URL_OVERRIDE="${2%/}"; shift 2 ;;
-        --model)    [ -n "${2:-}" ] || { log_error "--model requires an argument."; exit 1; }
-                    MODEL_OVERRIDE="$2"; shift 2 ;;
-        --insecure) INSECURE=true; shift ;;
-        --verbose|--debug) VERBOSE=true; shift ;;
-        -h|--help)  sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *)          PASSTHROUGH+=("$1"); shift ;;
-    esac
+MODEL="${MODEL_OVERRIDE:-${LETS_CLAUDE_MODEL:-${MODEL}}}"
+CONTEXT="${CONTEXT_OVERRIDE:-${LETS_CLAUDE_CONTEXT:-${CONTEXT}}}"
+OUTPUT_CAP="${CAP_OVERRIDE:-${CLAUDE_CODE_MAX_OUTPUT_TOKENS:-${LETS_CLAUDE_OUTPUT_CAP:-${OUTPUT_CAP}}}}"
+for v in CONTEXT OUTPUT_CAP; do
+    [ -z "${!v}" ] || is_count "${!v}" || { log_error "${v} must be a number of tokens (got: ${!v})."; exit 1; }
 done
 
 if [ -z "${ENDPOINTS}" ] && [ -z "${URL_OVERRIDE}" ]; then
     log_error "no configuration found. Run:  lets-claude setup"
     exit 1
 fi
-
-command -v claude  >/dev/null || { log_error "'claude' not found. npm install -g @anthropic-ai/claude-cli"; exit 1; }
 command -v curl    >/dev/null || { log_error "curl not found."; exit 1; }
 command -v python3 >/dev/null || { log_error "python3 not found."; exit 1; }
+[ "${DRY_RUN}" = true ] || command -v claude >/dev/null \
+    || { log_error "'claude' not found. Install it: ${CLAUDE_INSTALL_CMD}   (or: npm install -g @anthropic-ai/claude-code)"; exit 1; }
 
-CA_FOUND=""
 [ -n "${CA_PATH}" ] && [ -f "${CA_PATH}" ] && CA_FOUND="${CA_PATH}"
 
-BASE_URL=""
-MODELS_JSON=""
+BASE_URL=""; MODELS_JSON=""
 if [ -n "${URL_OVERRIDE}" ]; then
-    BASE_URL="${URL_OVERRIDE}"
+    BASE_URL="$(normalize_endpoint "${URL_OVERRIDE}")"
     probe "${BASE_URL}" > "${PROBE_OUT}" || { log_error "server not reachable at ${BASE_URL} (${PROBE_ERR})"; exit 1; }
     MODELS_JSON="$(cat "${PROBE_OUT}")"
 else
     FAILS=""
-    for cand in ${ENDPOINTS}; do
+    for cand in $(normalize_endpoints "${ENDPOINTS}"); do
         log_verbose "probing ${cand} ..."
-        if probe "${cand%/}" > "${PROBE_OUT}"; then BASE_URL="${cand%/}"; MODELS_JSON="$(cat "${PROBE_OUT}")"; break; fi
+        if probe "${cand}" > "${PROBE_OUT}"; then BASE_URL="${cand}"; MODELS_JSON="$(cat "${PROBE_OUT}")"; break; fi
         FAILS="${FAILS}
   ${cand}  ->  ${PROBE_ERR}"
         log_verbose "  ${cand}: ${PROBE_ERR}"
     done
     if [ -z "${BASE_URL}" ]; then
         log_error "no endpoint reachable:${FAILS}"
-        log_error "hints: 'DNS' = this machine isn't using your LAN's DNS server; 'timed out' = name resolves to the wrong IP (public instead of LAN?); 'refused' = server/port down."
+        log_error "hints: 'DNS' = this machine isn't using your LAN's DNS server; 'timed out' = name resolves to the wrong IP (public instead of LAN?); 'refused' = server/port down; 'HTTP 502' = start the model server."
         exit 1
     fi
 fi
@@ -308,15 +731,20 @@ case "${BASE_URL}" in
         fi ;;
 esac
 
-DISCOVERED="$(printf '%s' "${MODELS_JSON}" | python3 -c '
-import json, sys
-d = (json.load(sys.stdin).get("data") or [{}])[0]
-print(d.get("id", ""), d.get("max_model_len", ""))' 2>/dev/null)" || DISCOVERED=""
-DISCOVERED_ID="${DISCOVERED% *}"
-DISCOVERED_LEN="${DISCOVERED##* }"
-
-MODEL="${MODEL_OVERRIDE:-${DISCOVERED_ID}}"
+# a pinned model's own entry when the server lists it; else the first entry's
+# context, as for a box serving one model
+DISCOVERED="$(printf '%s' "${MODELS_JSON}" | model_entry "${MODEL}")" || DISCOVERED=""
+if [ "${DISCOVERED##*|}" = 0 ]; then
+    log "warning: ${BASE_URL} does not list ${MODEL} in /v1/models — requests to it will likely fail (check the id, or drop the pin to use what the server serves)."
+    DISCOVERED="$(printf '%s' "${MODELS_JSON}" | model_entry "")" || DISCOVERED=""
+    DISCOVERED="${MODEL}|${DISCOVERED#*|}"
+fi
+DISCOVERED_LEN="${DISCOVERED#*|}"; DISCOVERED_LEN="${DISCOVERED_LEN%%|*}"
+MODEL="${MODEL:-${DISCOVERED%%|*}}"
 [ -n "${MODEL}" ] || { log_error "could not discover a model from ${BASE_URL}/v1/models and no --model given."; exit 1; }
+MODEL_REAL="$(printf '%s' "${MODELS_JSON}" | model_real "${MODEL}")" || MODEL_REAL=""
+CONTEXT="${CONTEXT:-${DISCOVERED_LEN}}"
+is_count "${CONTEXT}" || CONTEXT=""
 
 export ANTHROPIC_AUTH_TOKEN="${TOKEN}"
 export ANTHROPIC_API_KEY="${TOKEN}"
@@ -324,24 +752,36 @@ export ANTHROPIC_BASE_URL="${BASE_URL}"
 export ANTHROPIC_DEFAULT_OPUS_MODEL="${MODEL}"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="${MODEL}"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="${MODEL}"
-if [ -n "${DISCOVERED_LEN}" ]; then
+if [ -n "${CONTEXT}" ]; then
     # Partition the server window: vLLM enforces input + max_tokens <= window,
     # so pin Claude Code's context to (window - output cap). Compaction then
     # fires before input can crowd out the output budget -- full-size responses
     # with no overflow-400 possible by construction (seen 2026-08-17:
     # 129,793 input + 32,000 requested -> 400 from vLLM).
-    OUTPUT_CAP="${CLAUDE_CODE_MAX_OUTPUT_TOKENS:-32768}"
+    OUTPUT_CAP="${OUTPUT_CAP:-$(default_output_cap "${CONTEXT}")}"
+    if [ "${OUTPUT_CAP}" -ge "${CONTEXT}" ]; then
+        log_error "output cap ${OUTPUT_CAP} leaves no room for input in a ${CONTEXT}-token window — lower OUTPUT_CAP (or --output-cap)."
+        exit 1
+    fi
     export CLAUDE_CODE_MAX_OUTPUT_TOKENS="${OUTPUT_CAP}"
-    export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$(( DISCOVERED_LEN - OUTPUT_CAP ))"
+    export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$(( CONTEXT - OUTPUT_CAP ))"
+else
+    log "warning: ${BASE_URL} does not report the context window; Claude Code will assume 200k. Set CONTEXT in ${CONFIG_FILE} (or --context)."
+    [ -z "${OUTPUT_CAP}" ] || export CLAUDE_CODE_MAX_OUTPUT_TOKENS="${OUTPUT_CAP}"
 fi
 case "${BASE_URL}" in
     https://*) [ -n "${CA_FOUND}" ] && export NODE_EXTRA_CA_CERTS="${CA_FOUND}"
                [ "${INSECURE}" = true ] && [ -z "${CA_FOUND}" ] && export NODE_TLS_REJECT_UNAUTHORIZED=0 ;;
 esac
 
-log "connecting: ${BASE_URL}  model: ${MODEL}${DISCOVERED_LEN:+  context: ${DISCOVERED_LEN}}"
-if [ ${#PASSTHROUGH[@]} -eq 0 ]; then
-    exec claude --model "${MODEL}"
-else
-    exec claude --model "${MODEL}" "${PASSTHROUGH[@]}"
+log "connecting: ${BASE_URL}${PRESET:+ (preset ${PRESET})}  model: ${MODEL}${MODEL_REAL:+ (${MODEL_REAL})}${CONTEXT:+  context: ${CONTEXT} = ${CLAUDE_CODE_MAX_CONTEXT_TOKENS} in + ${CLAUDE_CODE_MAX_OUTPUT_TOKENS} out}"
+if [ "${DRY_RUN}" = true ]; then
+    for v in ANTHROPIC_BASE_URL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL \
+             CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_MAX_OUTPUT_TOKENS NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED; do
+        [ -z "${!v:-}" ] || echo "${v}=${!v}"
+    done
+    echo "ANTHROPIC_AUTH_TOKEN=(set) ANTHROPIC_API_KEY=(set)"
+    echo "claude --model ${MODEL}${PASSTHROUGH[0]+ ${PASSTHROUGH[*]}}"
+    exit 0
 fi
+exec claude --model "${MODEL}" ${PASSTHROUGH[@]+"${PASSTHROUGH[@]}"}

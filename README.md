@@ -10,7 +10,7 @@ and stock macOS (bash 3.2).
 
 ```
 $ lets-claude
-[lets-claude] connecting: http://localhost:8000  model: Qwen/Qwen3-32B  context: 131072
+[lets-claude] connecting: http://localhost:8000  model: Qwen/Qwen3-32B  context: 131072 = 98304 in + 32768 out
 ╭── Claude Code ─────────────────────────────╮
 ```
 
@@ -23,8 +23,9 @@ curl -fsSL https://raw.githubusercontent.com/Umutayb/lets-claude/main/lets-claud
      -o ~/.local/bin/lets-claude
 chmod +x ~/.local/bin/lets-claude
 
-# 2. onboarding — asks for your endpoint(s), token, optional CA; saves config;
-#    verifies the server; installs itself on PATH
+# 2. onboarding — installs Claude Code if it's missing, asks for your
+#    endpoint(s), token, optional CA; saves config; installs itself on PATH;
+#    verifies the server, picks the model, checks /v1/messages
 lets-claude setup
 
 # 3. go
@@ -32,7 +33,9 @@ lets-claude              # interactive session
 lets-claude -p "hello"   # one-shot print mode (all args pass through to claude)
 ```
 
-Prerequisite: the Claude CLI itself — `npm install -g @anthropic-ai/claude-cli`.
+Prerequisite: Claude Code itself. Setup offers to install it with the
+official installer (`curl -fsSL https://claude.ai/install.sh | bash`;
+`npm install -g @anthropic-ai/claude-code` works too).
 
 ## What onboarding sets up
 
@@ -41,7 +44,7 @@ Prerequisite: the Claude CLI itself — `npm install -g @anthropic-ai/claude-cli
 
 | Question | Meaning |
 |---|---|
-| **Endpoints** | One or more base URLs, most-preferred first. At launch the first reachable one wins — so you can list `http://localhost:8000 https://llm.home.example` and the same script works on the server box, on your LAN, and over your VPN. |
+| **Endpoints** | One or more base URLs, most-preferred first. At launch the first reachable one wins — so you can list `http://localhost:8000 https://llm.home.example` and the same script works on the server box, on your LAN, and over your VPN. A missing scheme is filled in (IPs, `localhost`, bare hostnames and `*.local` get `http://`, domains `https://`) and a trailing `/v1` is dropped. |
 | **Token** | Sent as the API key. vLLM without `--api-key` accepts anything — the default placeholder is fine. |
 | **Root CA** | Only for `https` endpoints with a private CA (mkcert, step-ca, …). Node ignores the OS trust store, so the script exports `NODE_EXTRA_CA_CERTS` for you. |
 
@@ -53,16 +56,34 @@ Setup then **registers `lets-claude` as a command**:
 3. if `~/.local/bin` isn't on your `PATH`, offers to append
    `export PATH="$HOME/.local/bin:$PATH"` to the right shell profile
    (`~/.zshrc`, `~/.bashrc`, or `~/.bash_profile` on macOS bash),
-4. verifies with `command -v lets-claude`,
-5. and finishes with a live probe that shows the model your server is
-   currently serving.
+4. and finishes with a live check: the first reachable endpoint, the model
+   (asked when the server lists several, then pinned), its context window,
+   and one 1-token request to `/v1/messages`, which Claude Code needs and
+   `/v1/models` says nothing about.
+
+Re-running setup keeps the pins you set by hand (`MODEL`, `CONTEXT`,
+`OUTPUT_CAP`).
 
 After setup (and a shell restart if the PATH line was just added), typing
 `lets-claude` anywhere just works.
 
-Everything is overridable per run: `--url`, `--model`, `--insecure`,
-`--verbose`, or env vars `LETS_CLAUDE_ENDPOINTS` / `LETS_CLAUDE_TOKEN` /
-`LETS_CLAUDE_CA`.
+Everything is overridable per run: `--url`, `--model`, `--context`,
+`--output-cap`, `--insecure`, `--verbose`, or env vars
+`LETS_CLAUDE_ENDPOINTS` / `LETS_CLAUDE_TOKEN` / `LETS_CLAUDE_CA` /
+`LETS_CLAUDE_MODEL` / `LETS_CLAUDE_CONTEXT` / `LETS_CLAUDE_OUTPUT_CAP`.
+`--dry-run` prints the environment and the `claude` command without running
+it. Any other argument goes to `claude` (`--` ends lets-claude's own).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `lets-claude setup` | The onboarding above. |
+| `lets-claude setup preset <name>` | Another backend (server, token, model) saved under a name in `~/.config/lets-claude/presets/`; launch it with `lets-claude --<name>` (or `--preset <name>`). |
+| `lets-claude presets` | Lists the saved presets. |
+| `lets-claude install [--dir <path> \| --system]` | Makes this script the `lets-claude` command without any questions: replaces the copy already on `PATH`, else copies to `~/.local/bin` (or the directory given; `--system` is `/usr/local/bin`). |
+| `lets-claude update` | Replaces the installed script with the latest commit on `main`: downloaded pinned to that commit, checked to parse, stamped with `main-<commit>`, moved into place. A git checkout is left to `git pull`. |
+| `lets-claude --version` | The version (`dev` for a script not installed by `update`). |
 
 ## Cookbook
 
@@ -89,9 +110,12 @@ models leak `<think>` tags into the visible output.
 Claude Code doesn't recognize self-hosted model names and assumes a **200k**
 context window. If your server's `max_model_len` is smaller, long sessions
 overflow the server before Claude Code auto-compacts. `lets-claude` reads
-`max_model_len` from `/v1/models` at every launch and **partitions** it:
-`CLAUDE_CODE_MAX_OUTPUT_TOKENS` (default 32768) is reserved for responses and
-`CLAUDE_CODE_MAX_CONTEXT_TOKENS` gets the remainder. vLLM rejects any request
+`max_model_len` from `/v1/models` at every launch (a gateway's
+`context_length` too; a LoRA adapter runs in its base model's window) and
+**partitions** it: `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (default 32768, never
+more than a quarter of the window, so a 32k server still gets 24k of
+input) is reserved for responses and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` gets
+the remainder. vLLM rejects any request
 where `input + max_tokens` exceeds the window; with the partition, compaction
 always fires before the input side can crowd out the response budget, so
 those overflow 400s are impossible by construction — automatically correct
@@ -111,6 +135,18 @@ http://localhost:8000 https://llm.home.example http://server.local/vllm
 - on your LAN/VPN → the domain wins (put it behind nginx with
   `proxy_buffering off` so tokens stream)
 - mDNS fallback for LANs without internal DNS
+
+### Recipe 3b — two servers, one command each
+
+```bash
+lets-claude setup preset laptop      # e.g. http://localhost:11434, a small model
+lets-claude setup preset gateway     # a gateway listing many models: setup asks which
+lets-claude --laptop                 # the laptop's server
+lets-claude                          # the main config, as before
+```
+
+A preset is a small file of the same keys as the config, applied on top of
+it; the config's model and window pins don't carry over into a preset.
 
 ### Recipe 4 — private TLS with mkcert
 
@@ -133,12 +169,26 @@ consume the whole budget and return empty visible content.
 
 | Symptom | Cause / fix |
 |---|---|
-| `no endpoint reachable` | Server down, wrong URL, or (for domains) DNS not resolving from this network. `lets-claude --verbose` shows each probe. |
+| `no endpoint reachable` | Server down, wrong URL, or (for domains) DNS not resolving from this network. `lets-claude --verbose` shows each probe. The reason is named per endpoint: DNS, refused, timed out, TLS, `HTTP 401` (token), `404` (wrong path), `502`–`504` (proxy up, model server down). |
+| setup: `/v1/messages: HTTP 501` (or 404/405) | The server lists models but has no Anthropic Messages API, so Claude Code can't use it. Use a server release that serves `/v1/messages`, or put a translating proxy in front. |
+| `does not list <model>` | A pinned `MODEL` the server doesn't serve; fix the id or empty the pin. |
 | `certificate this machine doesn't trust` | Private CA: set `CA_PATH` in `~/.config/lets-claude/config`, or `--insecure` to test. |
 | Responses appear all at once, not streaming | A proxy is buffering. nginx: `proxy_buffering off; proxy_http_version 1.1;` and generous `proxy_read_timeout`. |
 | `tool_choice auto` errors in logs | Server started without `--enable-auto-tool-choice --tool-call-parser <p>`. |
 | Garbage `<think>` text in output | Missing `--reasoning-parser` on the server. |
-| Session dies mid-way on long tasks | Context overflow — confirm the launch line shows the right `context:` value; if your server hides `max_model_len`, set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` yourself. |
+| Session dies mid-way on long tasks | Context overflow — confirm the launch line shows the right `context:` value; if your server hides `max_model_len`, set `CONTEXT` in the config (or `--context`). |
+
+## Tests
+
+```bash
+tests/run.sh                                   # stock bash (3.2 on macOS)
+BASH_UNDER_TEST=/opt/homebrew/bin/bash tests/run.sh
+```
+
+They run every path that needs no model server against
+`tests/mock-server.py` with a throwaway `HOME`: endpoint normalization, the
+window partition, model choice, probe errors, setup, presets, install and
+update.
 
 ## License
 
