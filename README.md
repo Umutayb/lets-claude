@@ -17,21 +17,23 @@ $ lets-claude
 ## Quickstart
 
 ```bash
-# 1. get the script
-mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/Umutayb/lets-claude/main/lets-claude \
-     -o ~/.local/bin/lets-claude
-chmod +x ~/.local/bin/lets-claude
+curl -fsSL https://raw.githubusercontent.com/Umutayb/lets-claude/main/install.sh | bash
+```
 
-# 2. onboarding — installs Claude Code if it's missing, asks for your
-#    endpoint(s), token, optional CA; saves config; installs itself on PATH;
-#    verifies the server, picks the model, checks /v1/messages
-lets-claude setup
+That downloads lets-claude, then runs `lets-claude setup` at your terminal:
+it installs Claude Code if it's missing, asks for your endpoint(s), token
+and optional CA, puts `lets-claude` on your `PATH`, and checks the server.
+Then:
 
-# 3. go
+```bash
 lets-claude              # interactive session
 lets-claude -p "hello"   # one-shot print mode (all args pass through to claude)
 ```
+
+No terminal (CI, a Dockerfile)? The installer only installs the command;
+run `lets-claude setup` later, or `| bash -s -- --no-setup` to skip it
+anyway. By hand instead: download `lets-claude`, `chmod +x` it, run
+`./lets-claude setup`.
 
 Prerequisite: Claude Code itself. Setup offers to install it with the
 official installer (`curl -fsSL https://claude.ai/install.sh | bash`;

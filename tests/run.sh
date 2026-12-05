@@ -143,6 +143,30 @@ echo "not a script" > "${STATE}/script"
 check "update refuses a broken download" "$(LC_SCRIPT="${T}/bin2/lets-claude" PATH_UNDER_TEST="${BASEPATH}" lc update 2>&1; sed -i.bak 's/^LETS_CLAUDE_VERSION=.*/LETS_CLAUDE_VERSION="old"/' "${T}/bin2/lets-claude"; LC_SCRIPT="${T}/bin2/lets-claude" PATH_UNDER_TEST="${BASEPATH}" lc update)" "not a valid script"
 check "update refuses a git checkout" "$(mkdir -p "${T}/co/.git"; cp "${ROOT}/lets-claude" "${T}/co/"; LC_SCRIPT="${T}/co/lets-claude" lc update)" "is a git checkout"
 
+# --- install.sh, piped as from curl (fresh HOME each)
+cp "${ROOT}/lets-claude" "${STATE}/script"
+inst() {  # inst <tty file> [args]: install.sh piped into bash, as `curl ... | bash`
+    local tty="$1"; shift
+    rm -rf "${T}/home2"; mkdir -p "${T}/home2"
+    env -i HOME="${T}/home2" PATH="${BASEPATH}" SHELL=/bin/zsh TMPDIR="${T}" LETS_CLAUDE_TTY="${tty}" \
+        LETS_CLAUDE_UPDATE_GITHUB_API="${URL}" LETS_CLAUDE_UPDATE_GITHUB_RAW="${URL}" \
+        "${SH}" -s -- "$@" < "${ROOT}/install.sh" 2>&1
+}
+out="$(inst /nonexistent)"
+check "install.sh without a terminal" "${out}" "downloading lets-claude (main-abc1234)" \
+    "installed ${T}/home2/.local/bin/lets-claude (main-abc1234)" "run:  lets-claude setup"
+check "install.sh: installed copy is stamped" "$("${SH}" "${T}/home2/.local/bin/lets-claude" --version)" "lets-claude main-abc1234"
+printf '%s\n\n1\ny\ny\n' "${URL}" > "${T}/answers"
+out="$(inst "${T}/answers")"
+check "install.sh runs setup at the terminal" "${out}" "lets-claude setup — point Claude Code" \
+    "installed ${T}/home2/.local/bin/lets-claude (main-abc1234)" "/v1/messages: answers" "All set"
+check "install.sh: setup wrote the config" "$(cat "${T}/home2/.config/lets-claude/config")" "ENDPOINTS=\"${URL}\""
+check "install.sh --no-setup" "$(inst "${T}/answers" --no-setup)" "installed ${T}/home2/.local/bin/lets-claude"
+check_not "install.sh --no-setup asks nothing" "$(inst "${T}/answers" --no-setup)" "point Claude Code"
+check_not "install.sh leaves no temp copy" "$(ls "${T}")" "lets-claude-install."
+echo "not a script" > "${STATE}/script"
+check "install.sh refuses a broken download" "$(inst /nonexistent)" "not a valid lets-claude script"
+
 echo ""
 if [ "${fail}" = 0 ]; then echo "all ${n} checks passed (${SH}: $("${SH}" -c 'echo ${BASH_VERSION}'))"; else echo "FAILED (${n} checks)"; fi
 exit "${fail}"
