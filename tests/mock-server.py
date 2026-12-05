@@ -59,7 +59,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(401, {"type": "error", "error": {"type": "authentication_error", "message": "bad token"}})
         code = int(state("messages", "200"))
         if code != 200:
-            return self.send(code, {"error": "no messages API"})
+            return self.send(code, {"error": {"message": "POST /v1/messages is not supported by the Rust frontend yet. Set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend.", "type": "NotImplementedError"}})
         if self.path.startswith("/v1/messages/count_tokens"):
             return self.send(200, {"input_tokens": 10})
         model, text = body.get("model", "m1"), "pong"

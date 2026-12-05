@@ -109,7 +109,7 @@ sed -i.bak 's/^OUTPUT_CAP=""/OUTPUT_CAP="8192"/' "${T}/home/.config/lets-claude/
 printf '%s\n\n\n' "${URL}" | lc setup > /dev/null
 check "re-run setup keeps pins" "$(cat "${T}/home/.config/lets-claude/config")" 'OUTPUT_CAP="8192"'
 echo 501 > "${STATE}/messages"
-check "setup: no /v1/messages" "$(printf '%s\n\n\ny\n' "${URL}" | lc setup)" "/v1/messages: HTTP 501: this server has no Anthropic /v1/messages API"
+check "setup: no /v1/messages" "$(printf '%s\n\n\ny\n' "${URL}" | lc setup)" "/v1/messages: HTTP 501: the server does not serve the Anthropic Messages API here — server says: POST /v1/messages is not supported by the Rust frontend yet. Set VLLM_USE_RUST_FRONTEND=0"
 rm -f "${STATE}/messages"
 check "setup: missing claude, non-interactive" "$(PATH_UNDER_TEST="$(dirname "$(command -v python3)"):/usr/bin:/bin" lc setup < /dev/null)" \
     "Claude Code (the 'claude' command) is not installed" "claude.ai/install.sh"

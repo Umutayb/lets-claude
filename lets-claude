@@ -144,18 +144,30 @@ probe() {  # probe <base-url> -> prints /v1/models JSON on success; PROBE_ERR ex
 # minimal request (1 output token) tells whether the server speaks it.
 # MSG_ERR explains a failure.
 probe_messages() {  # probe_messages <base-url> <model>
-    local tls code body; tls="$(tls_args_for "$1")"
+    local tls code body msg; tls="$(tls_args_for "$1")"
     body="$(python3 -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}))' "$2")"
     local IFS='|'; # shellcheck disable=SC2086
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 ${tls:+$tls} -H "x-api-key: ${TOKEN}" \
+    code="$(curl -s -o "${PROBE_OUT}.msg" -w '%{http_code}' --max-time 60 ${tls:+$tls} -H "x-api-key: ${TOKEN}" \
         -H "Authorization: Bearer ${TOKEN}" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
         -d "${body}" "$1/v1/messages" 2>/dev/null)" || true
+    # the server's own explanation, as it gave it (JSON error.message, else the body's start)
+    msg="$(python3 -c '
+import json, sys
+raw = open(sys.argv[1], errors="replace").read()
+try:
+    e = json.loads(raw).get("error")
+    m = e.get("message") if isinstance(e, dict) else e
+except Exception:
+    m = None
+print(" ".join(str(m or raw).split())[:300])' "${PROBE_OUT}.msg" 2>/dev/null)" || msg=""
+    rm -f "${PROBE_OUT}.msg"
     case "${code}" in
         200)         MSG_ERR=""; return 0 ;;
-        404|405|501) MSG_ERR="HTTP ${code}: this server has no Anthropic /v1/messages API (vLLM: a recent release serves it; check its docs)" ;;
+        404|405|501) MSG_ERR="HTTP ${code}: the server does not serve the Anthropic Messages API here" ;;
         000|"")      MSG_ERR="no answer within 60 s" ;;
         *)           MSG_ERR="HTTP ${code} from /v1/messages" ;;
     esac
+    [ -z "${msg}" ] || MSG_ERR="${MSG_ERR} — server says: ${msg}"
     return 1
 }
 

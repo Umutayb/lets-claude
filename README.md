@@ -172,7 +172,7 @@ consume the whole budget and return empty visible content.
 | Symptom | Cause / fix |
 |---|---|
 | `no endpoint reachable` | Server down, wrong URL, or (for domains) DNS not resolving from this network. `lets-claude --verbose` shows each probe. The reason is named per endpoint: DNS, refused, timed out, TLS, `HTTP 401` (token), `404` (wrong path), `502`–`504` (proxy up, model server down). |
-| setup: `/v1/messages: HTTP 501` (or 404/405) | The server lists models but has no Anthropic Messages API, so Claude Code can't use it. Use a server release that serves `/v1/messages`, or put a translating proxy in front. |
+| setup: `/v1/messages: HTTP 501` (or 404/405) | The server lists models but doesn't serve the Anthropic Messages API there, so Claude Code can't use it; setup shows the server's own reason. vLLM serves `/v1/messages` from its Python frontend; its Rust frontend (`owned_by: vllm-frontend-rs` in `/v1/models`) doesn't yet: start vLLM with `VLLM_USE_RUST_FRONTEND=0`. |
 | `does not list <model>` | A pinned `MODEL` the server doesn't serve; fix the id or empty the pin. |
 | `certificate this machine doesn't trust` | Private CA: set `CA_PATH` in `~/.config/lets-claude/config`, or `--insecure` to test. |
 | Responses appear all at once, not streaming | A proxy is buffering. nginx: `proxy_buffering off; proxy_http_version 1.1;` and generous `proxy_read_timeout`. |
